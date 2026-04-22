@@ -10,12 +10,12 @@ static water_sensor_data_t s_water_data = {
     .voltage = 0.0f,
     .current = 0.0f,
     .power = 0.0f,
-    .total_energy_wh = 0.0f,
     .total_energy_kwh = 0.0f,
-    .last_energy_tick = 0,
+    .last_energy_tick_ms = 0,
 };
 
 static EventGroupHandle_t s_wifi_event_group = NULL;
+static SemaphoreHandle_t  s_data_mutex       = NULL;
 
 water_sensor_data_t *water_data_get(void) {
     return &s_water_data;
@@ -27,26 +27,36 @@ EventGroupHandle_t water_data_get_event_group(void) {
 
 void water_data_init(void) {
     s_wifi_event_group = xEventGroupCreate();
+    s_data_mutex = xSemaphoreCreateMutex();
 }
 
-void water_data_update_energy(uint32_t current_tick_ms) {
-    if (s_water_data.last_energy_tick == 0) {
-        s_water_data.last_energy_tick = current_tick_ms;
+void water_data_lock(void) {
+    if (s_data_mutex) {
+        xSemaphoreTake(s_data_mutex, portMAX_DELAY);
+    }
+}
+
+void water_data_unlock(void) {
+    if (s_data_mutex) {
+        xSemaphoreGive(s_data_mutex);
+    }
+}
+
+void water_data_update_energy(int64_t current_tick_ms) {
+    if (s_water_data.last_energy_tick_ms == 0) {
+        s_water_data.last_energy_tick_ms = current_tick_ms;
         return;
     }
 
-    uint32_t delta_ms = current_tick_ms - s_water_data.last_energy_tick;
-    if (delta_ms == 0 || delta_ms > 60000) {
-        s_water_data.last_energy_tick = current_tick_ms;
+    int64_t delta_ms = current_tick_ms - s_water_data.last_energy_tick_ms;
+    if (delta_ms <= 0 || delta_ms > 60000) {
+        s_water_data.last_energy_tick_ms = current_tick_ms;
         return;
     }
 
-    float delta_hours = delta_ms / 3600000.0f;
-    float power_kw = s_water_data.power / 1000.0f;
-    float energy_delta_kwh = power_kw * delta_hours;
-    float energy_delta_wh = power_kw * delta_hours * 1000.0f;
+    float delta_hours = (float)delta_ms / 3600000.0f;
+    float energy_delta_kwh = (s_water_data.power / 1000.0f) * delta_hours;
 
     s_water_data.total_energy_kwh += energy_delta_kwh;
-    s_water_data.total_energy_wh += energy_delta_wh;
-    s_water_data.last_energy_tick = current_tick_ms;
+    s_water_data.last_energy_tick_ms = current_tick_ms;
 }

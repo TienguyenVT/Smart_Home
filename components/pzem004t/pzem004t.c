@@ -172,7 +172,8 @@ void pzem004t_task(void *pvParameters) {
     xEventGroupWaitBits(evt, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
     ESP_LOGI(TAG, "WiFi connected! PZEM-004T bat dau hoat dong.");
 
-    pzem004t_init();
+    /* NOTE: pzem004t_init() is called from app_main() before this task starts.
+     * Do NOT call it again here — it would reinstall the UART driver. */
 
     water_sensor_data_t *data = water_data_get();
 
@@ -200,11 +201,13 @@ void pzem004t_task(void *pvParameters) {
         if (err == ESP_OK) {
             retry_count = 0;
 
+            water_data_lock();
             data->voltage = voltage;
             data->current = current;
             data->power = power;
+            water_data_unlock();
 
-            water_data_update_energy(esp_timer_get_time() / 1000);
+            water_data_update_energy((int64_t)(esp_timer_get_time() / 1000));
         } else {
             retry_count++;
             ESP_LOGW(TAG, "Read failed (retry %d/%d): %s",

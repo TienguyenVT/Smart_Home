@@ -38,7 +38,8 @@ static float calculate_flow_rate(uint32_t pulses, uint32_t period_ms) {
     if (pulses == 0 || period_ms == 0) {
         return 0.0f;
     }
-    return (float)pulses * 60000.0f / (YFS201_PULSES_PER_LITER * (float)period_ms);
+    float flow_rate_lpm = (float)pulses * 60000.0f / (YFS201_PULSES_PER_LITER * (float)period_ms);
+    return flow_rate_lpm * 1000.0f; // Convert L/min to mL/min
 }
 
 static void update_flow_mode(water_sensor_data_t *data, float flow_rate) {
@@ -56,7 +57,7 @@ static void update_flow_mode(water_sensor_data_t *data, float flow_rate) {
                 data->mode = FLOW_MODE_LEAK;
                 leak_cycles++;
                 if (leak_cycles >= LEAK_ALERT_COOLDOWN_CYCLES && leak_cooldown <= 0) {
-                    ESP_LOGW(TAG, "PHAT HIEN RO RI! Luu luong: %.2f L/min", flow_rate);
+                    ESP_LOGW(TAG, "PHAT HIEN RO RI! Luu luong: %.0f mL/min", flow_rate);
                     leak_cooldown = LEAK_ALERT_COOLDOWN_CYCLES;
                     leak_cycles = 0;
                 }
@@ -96,7 +97,7 @@ void water_flow_sensor_init(void) {
     gpio_isr_handler_add(YFS201_SIGNAL_PIN, flow_pulse_isr, NULL);
 
     ESP_LOGI(TAG, "YF-S201 ready. VCC=5V, Signal=GPIO%d, GND=GND", YFS201_SIGNAL_PIN);
-    ESP_LOGI(TAG, "Thong so: %d xung/L, chu ky tinh=%.1fs, nguong=%.2f L/min",
+    ESP_LOGI(TAG, "Thong so: %d xung/L, chu ky tinh=%.1fs, nguong=%.0f mL/min",
              (int)YFS201_PULSES_PER_LITER,
              FLOW_CALC_PERIOD_MS / 1000.0f,
              FLOW_DETECT_THRESHOLD);
@@ -120,25 +121,25 @@ void water_flow_sensor_task(void *pvParameters) {
     while (1) {
         uint32_t current_time = xTaskGetTickCount() * portTICK_PERIOD_MS;
 
-        uint32_t elapsed = (current_time >= last_calc_time)
-                           ? (current_time - last_calc_time)
-                           : FLOW_CALC_PERIOD_MS;
+        /* Unsigned subtraction handles wrap-around naturally for uint32_t */
+        uint32_t elapsed = current_time - last_calc_time;
 
         if (first_cycle || elapsed >= FLOW_CALC_PERIOD_MS) {
             uint32_t pulses = get_and_reset_pulse_count();
             uint32_t period_ms = first_cycle ? FLOW_CALC_PERIOD_MS : elapsed;
 
             float flow_rate = calculate_flow_rate(pulses, period_ms);
-
-            data->pulse_count += pulses;
             float volume_this_cycle = (flow_rate * period_ms) / 60000.0f;
+
+            water_data_lock();
+            data->pulse_count += pulses;
             data->total_volume += volume_this_cycle;
             data->flow_rate = flow_rate;
-
             update_flow_mode(data, flow_rate);
+            water_data_unlock();
 
             if (flow_rate != prev_flow_rate || data->mode != FLOW_MODE_IDLE) {
-                ESP_LOGI(TAG, "Flow: %.2f L/min | Total: %.3f L | Pulses: %lu | Mode: %d",
+                ESP_LOGI(TAG, "Flow: %.0f mL/min | Total: %.0f mL | Pulses: %lu | Mode: %d",
                          flow_rate, data->total_volume, pulses, data->mode);
                 prev_flow_rate = flow_rate;
             }
@@ -147,6 +148,6 @@ void water_flow_sensor_task(void *pvParameters) {
             first_cycle = false;
         }
 
-        vTaskDelay(pdMS_TO_TICKS(FLOW_CALC_PERIOD_MS));
+        vTaskDelay(pdMS_TO_TICKS(100));
     }
 }

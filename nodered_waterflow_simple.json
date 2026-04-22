@@ -1,0 +1,332 @@
+[
+    {
+        "id": "flow-tab-waterflow",
+        "type": "tab",
+        "label": "Water Flow - MQTT to MongoDB",
+        "disabled": false,
+        "info": "MQTT (waterflow/sensors/data + relay/status) -> Validation -> MongoDB"
+    },
+    {
+        "id": "mqtt-sensor-in",
+        "type": "mqtt in",
+        "z": "flow-tab-waterflow",
+        "name": "HiveMQ - sensors/data",
+        "topic": "waterflow/sensors/data",
+        "qos": "0",
+        "datatype": "auto-detect",
+        "broker": "hivemq-broker-btl",
+        "nl": false,
+        "rap": true,
+        "rh": 0,
+        "inputs": 0,
+        "x": 150,
+        "y": 160,
+        "wires": [
+            [
+                "parse-sensor-json"
+            ]
+        ]
+    },
+    {
+        "id": "parse-sensor-json",
+        "type": "json",
+        "z": "flow-tab-waterflow",
+        "name": "Parse JSON",
+        "property": "payload",
+        "action": "obj",
+        "pretty": false,
+        "x": 370,
+        "y": 160,
+        "wires": [
+            [
+                "prepare-sensor-doc"
+            ]
+        ]
+    },
+    {
+        "id": "prepare-sensor-doc",
+        "type": "function",
+        "z": "flow-tab-waterflow",
+        "name": "1. Filter & Normalize",
+        "func": "// ══════════════════════════════════════════════════════════\n// Validate và chuẩn hoá dữ liệu\n// ══════════════════════════════════════════════════════════\n\nvar d = msg.payload;\nif (!d || typeof d !== 'object') {\n    node.warn('Payload không phải JSON hop le: ' + JSON.stringify(d));\n    return null;\n}\n\n// Gán giá trị mặc định cho các trường để tránh bị null/undefined\nd.voltage      = (d.voltage !== undefined)      ? parseFloat(d.voltage) : 0;\nd.current      = (d.current !== undefined)      ? parseFloat(d.current) : 0;\nd.power        = (d.power !== undefined)        ? parseFloat(d.power) : 0;\nd.energy       = (d.energy !== undefined)       ? parseFloat(d.energy) : 0;\nd.flow_rate    = (d.flow_rate !== undefined)    ? parseFloat(d.flow_rate) : 0;\nd.total_volume = (d.total_volume !== undefined) ? parseFloat(d.total_volume) : 0;\nd.pulse_count  = (d.pulse_count !== undefined)  ? parseFloat(d.pulse_count) : 0;\nd.mac_address  = (d.mac_address !== undefined)  ? String(d.mac_address) : \"unknown\";\n\n// Inject thời gian hệ thống server nhận được\nd.received_at = new Date();\n\n// Xóa bỏ các message bị lỗi (ví dụ không có MAC hoặc giá trị bất thường nếu cần)\n// if (d.mac_address === \"unknown\") {\n//     node.warn('Không có địa chỉ MAC — dropping');\n//     return null;\n// }\n\nmsg.payload = d;\nreturn msg;",
+        "outputs": 1,
+        "timeout": "",
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 600,
+        "y": 160,
+        "wires": [
+            [
+                "mongo-sensor-insert",
+                "debug-sensor-in"
+            ]
+        ]
+    },
+    {
+        "id": "debug-sensor-in",
+        "type": "debug",
+        "z": "flow-tab-waterflow",
+        "name": "Debug: Truoc khi luu DB",
+        "active": true,
+        "tosidebar": true,
+        "console": false,
+        "tostatus": true,
+        "complete": "payload",
+        "targetType": "msg",
+        "statusVal": "payload.mac_address",
+        "statusType": "msg",
+        "x": 860,
+        "y": 100,
+        "wires": []
+    },
+    {
+        "id": "mongo-sensor-insert",
+        "type": "mongodb4",
+        "z": "flow-tab-waterflow",
+        "clientNode": "mongo-client-btl",
+        "mode": "collection",
+        "collection": "sensor_readings",
+        "operation": "insertOne",
+        "output": "toArray",
+        "maxTimeMS": "0",
+        "handleDocId": false,
+        "name": "Save → sensor_readings",
+        "x": 870,
+        "y": 160,
+        "wires": [
+            [
+                "log-sensor-success"
+            ]
+        ]
+    },
+    {
+        "id": "log-sensor-success",
+        "type": "function",
+        "z": "flow-tab-waterflow",
+        "name": "Log Sensor OK",
+        "func": "var count = context.get('sensorCount') || 0;\ncount = count + 1;\ncontext.set('sensorCount', count);\n\nvar now = new Date().toLocaleTimeString('vi-VN');\n\nnode.status({\n    fill: 'green',\n    shape: 'dot',\n    text: 'Sensor #' + count + ' | ' + now\n});\n\nvar dbResult = msg.payload;\n\nmsg.payload = {\n    message: \"Lưu Database thành công (Sensor)\",\n    insertedId: dbResult.insertedId || \"unknown\",\n    count: count,\n    time: now\n};\n\nreturn msg;",
+        "outputs": 1,
+        "timeout": "",
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 1100,
+        "y": 160,
+        "wires": [
+            [
+                "debug-sensor-result"
+            ]
+        ]
+    },
+    {
+        "id": "debug-sensor-result",
+        "type": "debug",
+        "z": "flow-tab-waterflow",
+        "name": "Debug: Luu Thanh Cong",
+        "active": true,
+        "tosidebar": true,
+        "console": false,
+        "tostatus": true,
+        "complete": "payload",
+        "targetType": "msg",
+        "statusVal": "payload.insertedId",
+        "statusType": "msg",
+        "x": 1330,
+        "y": 160,
+        "wires": []
+    },
+    {
+        "id": "mqtt-relay-in",
+        "type": "mqtt in",
+        "z": "flow-tab-waterflow",
+        "name": "HiveMQ - relay/status",
+        "topic": "waterflow/relay/status",
+        "qos": "0",
+        "datatype": "auto-detect",
+        "broker": "hivemq-broker-btl",
+        "nl": false,
+        "rap": true,
+        "rh": 0,
+        "inputs": 0,
+        "x": 150,
+        "y": 360,
+        "wires": [
+            [
+                "parse-relay-json"
+            ]
+        ]
+    },
+    {
+        "id": "parse-relay-json",
+        "type": "json",
+        "z": "flow-tab-waterflow",
+        "name": "Parse JSON",
+        "property": "payload",
+        "action": "obj",
+        "pretty": false,
+        "x": 370,
+        "y": 360,
+        "wires": [
+            [
+                "prepare-relay-doc"
+            ]
+        ]
+    },
+    {
+        "id": "prepare-relay-doc",
+        "type": "function",
+        "z": "flow-tab-waterflow",
+        "name": "1. Filter & Normalize",
+        "func": "\nvar d = msg.payload;\nif (!d || typeof d !== 'object') {\n    node.warn('Payload không phải JSON hop le: ' + JSON.stringify(d));\n    return null;\n}\n\nd.mac_address  = (d.mac_address !== undefined)  ? String(d.mac_address) : \"unknown\";\n// Inject thời gian hệ thống server nhận được\nd.received_at = new Date();\n\nmsg.payload = d;\nreturn msg;",
+        "outputs": 1,
+        "timeout": "",
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 600,
+        "y": 360,
+        "wires": [
+            [
+                "mongo-relay-insert",
+                "debug-relay-in"
+            ]
+        ]
+    },
+    {
+        "id": "debug-relay-in",
+        "type": "debug",
+        "z": "flow-tab-waterflow",
+        "name": "Debug: Truoc khi luu DB",
+        "active": true,
+        "tosidebar": true,
+        "console": false,
+        "tostatus": true,
+        "complete": "payload",
+        "targetType": "msg",
+        "statusVal": "payload.relay",
+        "statusType": "msg",
+        "x": 860,
+        "y": 300,
+        "wires": []
+    },
+    {
+        "id": "mongo-relay-insert",
+        "type": "mongodb4",
+        "z": "flow-tab-waterflow",
+        "clientNode": "mongo-client-btl",
+        "mode": "collection",
+        "collection": "relay_events",
+        "operation": "insertOne",
+        "output": "toArray",
+        "maxTimeMS": "0",
+        "handleDocId": false,
+        "name": "Save → relay_events",
+        "x": 860,
+        "y": 360,
+        "wires": [
+            [
+                "log-relay-success"
+            ]
+        ]
+    },
+    {
+        "id": "log-relay-success",
+        "type": "function",
+        "z": "flow-tab-waterflow",
+        "name": "Log Relay OK",
+        "func": "var count = context.get('relayCount') || 0;\ncount = count + 1;\ncontext.set('relayCount', count);\n\nvar now = new Date().toLocaleTimeString('vi-VN');\n\nnode.status({\n    fill: 'blue',\n    shape: 'dot',\n    text: 'Relay #' + count + ' | ' + now\n});\n\nvar dbResult = msg.payload;\n\nmsg.payload = {\n    message: \"Lưu Database thành công (Relay)\",\n    insertedId: dbResult.insertedId || \"unknown\",\n    count: count,\n    time: now\n};\n\nreturn msg;",
+        "outputs": 1,
+        "timeout": "",
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 1100,
+        "y": 360,
+        "wires": [
+            [
+                "debug-relay-result"
+            ]
+        ]
+    },
+    {
+        "id": "debug-relay-result",
+        "type": "debug",
+        "z": "flow-tab-waterflow",
+        "name": "Debug: Luu Thanh Cong",
+        "active": true,
+        "tosidebar": true,
+        "console": false,
+        "tostatus": true,
+        "complete": "payload",
+        "targetType": "msg",
+        "statusVal": "payload.insertedId",
+        "statusType": "msg",
+        "x": 1330,
+        "y": 360,
+        "wires": []
+    },
+    {
+        "id": "comment_credentials",
+        "type": "comment",
+        "z": "flow-tab-waterflow",
+        "name": "⚠ CẤU HÌNH BẮT BUỘC (QUAN TRỌNG)",
+        "info": "1. Nhấn đúp vào node 'HiveMQ...'\n2. Bấm biểu tượng ✏️ ở HiveMQ Cloud BTL\n3. Chuyển sang Tab Security và nhập lại:\n   Username: Cntt1234\n   Password: Cntt1234\n4. Node-RED luôn xoá password khi export nên bạn phải nhập thủ công.",
+        "x": 200,
+        "y": 100,
+        "wires": []
+    },
+    {
+        "id": "hivemq-broker-btl",
+        "type": "mqtt-broker",
+        "name": "HiveMQ Cloud BTL",
+        "broker": "eaa56c03c1bd4c0194b2fb3dd11cfe4a.s1.eu.hivemq.cloud",
+        "port": "8883",
+        "tls": true,
+        "clientid": "nodered_waterflow_btl",
+        "autoConnect": true,
+        "usetls": true,
+        "protocolVersion": "4",
+        "keepalive": "60",
+        "cleansession": true,
+        "autoUnsubscribe": true,
+        "birthTopic": "",
+        "birthQos": "0",
+        "birthPayload": "",
+        "closeTopic": "",
+        "closeQos": "0",
+        "closePayload": "",
+        "willTopic": "",
+        "willQos": "0",
+        "willPayload": "",
+        "sessionExpiry": "",
+        "credentials": {
+            "user": "Cntt1234",
+            "password": "Cntt1234"
+        }
+    },
+    {
+        "id": "mongo-client-btl",
+        "type": "mongodb4-client",
+        "name": "Local MongoDB",
+        "protocol": "mongodb",
+        "hostname": "127.0.0.1",
+        "port": "27017",
+        "dbName": "waterflow_db",
+        "appName": "",
+        "authSource": "",
+        "authMechanism": "DEFAULT",
+        "tls": false,
+        "tlsInsecure": false,
+        "tlsCAFile": "",
+        "tlsCertificateKeyFile": "",
+        "tlsAllowInvalidCertificates": false,
+        "tlsAllowInvalidHostnames": false,
+        "uri": "mongodb://127.0.0.1:27017/waterflow_db",
+        "uriTabActive": "tab-uri-simple"
+    }
+]

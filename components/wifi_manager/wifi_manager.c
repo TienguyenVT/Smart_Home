@@ -14,6 +14,12 @@
 #include "esp_netif_sntp.h"
 #include "esp_sntp.h"
 #include <string.h>
+#include <stdlib.h>
+#include <ctype.h>
+
+#define WIFI_STA_MAX_RETRY 10
+static int s_retry_count = 0;
+static httpd_handle_t s_http_server = NULL;
 
 static const char *TAG = "WIFI_AP";
 
@@ -23,6 +29,35 @@ static bool s_wifi_connected = false;
 static void format_mac(uint8_t *mac, char *out) {
     snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X",
              mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
+static int hex_char_to_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static void url_decode(char *dst, const char *src, size_t dst_size) {
+    size_t di = 0;
+    while (*src && di < dst_size - 1) {
+        if (*src == '+') {
+            dst[di++] = ' ';
+            src++;
+        } else if (*src == '%' && src[1] && src[2]) {
+            int h = hex_char_to_val(src[1]);
+            int l = hex_char_to_val(src[2]);
+            if (h >= 0 && l >= 0) {
+                dst[di++] = (char)((h << 4) | l);
+                src += 3;
+            } else {
+                dst[di++] = *src++;
+            }
+        } else {
+            dst[di++] = *src++;
+        }
+    }
+    dst[di] = '\0';
 }
 
 static esp_err_t wifi_config_save(const char *ssid, const char *password) {
@@ -138,34 +173,41 @@ static esp_err_t connect_post_handler(httpd_req_t *req) {
     }
     content[ret] = '\0';
 
+    char raw_ssid[128] = {0}, raw_password[128] = {0};
     char ssid[64] = {0}, password[64] = {0};
-    char *ssid_start, *ssid_end, *pass_start, *pass_end;
+    char *field_start, *field_end;
 
-    ssid_start = strstr(content, "ssid=");
-    if (ssid_start) {
-        ssid_start += 5;
-        ssid_end = strchr(ssid_start, '&');
-        if (ssid_end) {
-            int len = ssid_end - ssid_start;
-            if (len > 63) len = 63;
-            strncpy(ssid, ssid_start, len);
+    /* Extract raw SSID (URL-encoded) */
+    field_start = strstr(content, "ssid=");
+    if (field_start) {
+        field_start += 5;
+        field_end = strchr(field_start, '&');
+        if (field_end) {
+            int len = field_end - field_start;
+            if (len > (int)(sizeof(raw_ssid) - 1)) len = sizeof(raw_ssid) - 1;
+            strncpy(raw_ssid, field_start, len);
         } else {
-            strncpy(ssid, ssid_start, 63);
+            strncpy(raw_ssid, field_start, sizeof(raw_ssid) - 1);
         }
     }
 
-    pass_start = strstr(content, "password=");
-    if (pass_start) {
-        pass_start += 9;
-        pass_end = strchr(pass_start, '&');
-        if (pass_end) {
-            int len = pass_end - pass_start;
-            if (len > 63) len = 63;
-            strncpy(password, pass_start, len);
+    /* Extract raw password (URL-encoded) */
+    field_start = strstr(content, "password=");
+    if (field_start) {
+        field_start += 9;
+        field_end = strchr(field_start, '&');
+        if (field_end) {
+            int len = field_end - field_start;
+            if (len > (int)(sizeof(raw_password) - 1)) len = sizeof(raw_password) - 1;
+            strncpy(raw_password, field_start, len);
         } else {
-            strncpy(password, pass_start, 63);
+            strncpy(raw_password, field_start, sizeof(raw_password) - 1);
         }
     }
+
+    /* URL-decode to handle special characters */
+    url_decode(ssid, raw_ssid, sizeof(ssid));
+    url_decode(password, raw_password, sizeof(password));
 
     if (strlen(ssid) == 0) {
         httpd_resp_send_500(req);
@@ -210,6 +252,87 @@ static esp_err_t http_404_error_handler(httpd_req_t *req, httpd_err_code_t err) 
     return ESP_OK;
 }
 
+// ==================== REST API HANDLERS ====================
+
+static esp_err_t api_relay_get_handler(httpd_req_t *req) {
+    water_sensor_data_t *data = water_data_get();
+    char resp[256];
+    water_data_lock();
+    snprintf(resp, sizeof(resp),
+        "{\"relay\":\"%s\",\"mac_address\":\"%s\","
+        "\"flow_rate\":%.2f,\"total_volume\":%.3f,"
+        "\"voltage\":%.1f,\"current\":%.3f,\"power\":%.1f,\"mode\":\"%s\"}",
+        relay_get_state() ? "ON" : "OFF",
+        data->mac_address,
+        data->flow_rate, data->total_volume,
+        data->voltage, data->current, data->power,
+        data->mode == FLOW_MODE_IDLE ? "IDLE" :
+        data->mode == FLOW_MODE_ACTIVE ? "ACTIVE" :
+        data->mode == FLOW_MODE_LEAK ? "LEAK" : "CONFIG");
+    water_data_unlock();
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
+    return ESP_OK;
+}
+
+static esp_err_t api_relay_post_handler(httpd_req_t *req) {
+    char content[256] = {0};
+    int ret = httpd_req_recv(req, content, sizeof(content) - 1);
+    if (ret <= 0) {
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    content[ret] = '\0';
+
+    if (strstr(content, "\"action\":\"ON\"") || strstr(content, "\"action\":\"on\"")) {
+        mqtt_manager_set_relay(true);
+    } else if (strstr(content, "\"action\":\"OFF\"") || strstr(content, "\"action\":\"off\"")) {
+        mqtt_manager_set_relay(false);
+    } else if (strstr(content, "\"action\":\"TOGGLE\"") || strstr(content, "\"action\":\"toggle\"")) {
+        relay_toggle();
+        mqtt_manager_set_relay(relay_get_state());
+    } else {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid action");
+        return ESP_FAIL;
+    }
+
+    const char *resp = "{\"status\":\"ok\"}";
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
+    return ESP_OK;
+}
+
+static esp_err_t api_status_get_handler(httpd_req_t *req) {
+    water_sensor_data_t *data = water_data_get();
+    char resp[512];
+    water_data_lock();
+    snprintf(resp, sizeof(resp),
+        "{\"mac_address\":\"%s\","
+        "\"flow_rate\":%.2f,\"total_volume\":%.3f,\"pulse_count\":%lu,"
+        "\"voltage\":%.1f,\"current\":%.3f,\"power\":%.1f,\"energy\":%.4f,"
+        "\"mode\":\"%s\",\"relay\":\"%s\"}",
+        data->mac_address,
+        data->flow_rate, data->total_volume, data->pulse_count,
+        data->voltage, data->current, data->power, data->total_energy_kwh,
+        data->mode == FLOW_MODE_IDLE ? "IDLE" :
+        data->mode == FLOW_MODE_ACTIVE ? "ACTIVE" :
+        data->mode == FLOW_MODE_LEAK ? "LEAK" : "CONFIG",
+        relay_get_state() ? "ON" : "OFF");
+    water_data_unlock();
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
+    return ESP_OK;
+}
+
+static esp_err_t api_reset_post_handler(httpd_req_t *req) {
+    (void)req;
+    vTaskDelay(pdMS_TO_TICKS(500));
+    esp_restart();
+    return ESP_OK;
+}
+
 static httpd_handle_t start_http_server(void) {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = HTTP_PORT;
@@ -221,12 +344,21 @@ static httpd_handle_t start_http_server(void) {
     httpd_handle_t server = NULL;
     if (httpd_start(&server, &config) == ESP_OK) {
         httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, http_404_error_handler);
-        
+
         httpd_uri_t root = {.uri = "/", .method = HTTP_GET, .handler = root_get_handler};
         httpd_uri_t connect = {.uri = "/connect", .method = HTTP_POST, .handler = connect_post_handler};
-        
+
+        httpd_uri_t api_status = {.uri = "/api/status", .method = HTTP_GET, .handler = api_status_get_handler};
+        httpd_uri_t api_relay = {.uri = "/api/relay", .method = HTTP_GET, .handler = api_relay_get_handler};
+        httpd_uri_t api_relay_post = {.uri = "/api/relay", .method = HTTP_POST, .handler = api_relay_post_handler};
+        httpd_uri_t api_reset = {.uri = "/api/reset", .method = HTTP_POST, .handler = api_reset_post_handler};
+
         httpd_register_uri_handler(server, &root);
         httpd_register_uri_handler(server, &connect);
+        httpd_register_uri_handler(server, &api_status);
+        httpd_register_uri_handler(server, &api_relay);
+        httpd_register_uri_handler(server, &api_relay_post);
+        httpd_register_uri_handler(server, &api_reset);
         ESP_LOGI(TAG, "HTTP server started on port %d", HTTP_PORT);
     }
     return server;
@@ -250,8 +382,10 @@ static void wifi_sta_event_handler(void *arg, esp_event_base_t event_base,
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
         ESP_LOGI(TAG, "Da ket noi WiFi - IP: " IPSTR, IP2STR(&event->ip_info.ip));
 
+        s_retry_count = 0; /* Reset retry counter on successful connection */
+
         uint8_t mac[6];
-        ESP_ERROR_CHECK(esp_wifi_get_mac(WIFI_MODE_STA, mac));
+        ESP_ERROR_CHECK(esp_wifi_get_mac(WIFI_IF_STA, mac));
         format_mac(mac, s_mac_str);
         memcpy(water_data_get()->mac_address, s_mac_str, sizeof(s_mac_str));
         ESP_LOGI(TAG, "MAC: %s", s_mac_str);
@@ -264,6 +398,11 @@ static void wifi_sta_event_handler(void *arg, esp_event_base_t event_base,
         mqtt_manager_start();
         esp_wifi_set_ps(WIFI_PS_NONE);
 
+        /* Start HTTP server in STA mode for REST API access */
+        if (s_http_server == NULL) {
+            s_http_server = start_http_server();
+        }
+
         setenv("TZ", "ICT-7", 1);
         tzset();
         esp_sntp_config_t sntp_cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
@@ -271,10 +410,17 @@ static void wifi_sta_event_handler(void *arg, esp_event_base_t event_base,
         esp_netif_sntp_init(&sntp_cfg);
         water_data_get()->mode = FLOW_MODE_IDLE;
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
-        ESP_LOGW(TAG, "Mat ket noi WiFi. Dang thu ket noi lai...");
-        xEventGroupClearBits(water_data_get_event_group(), WIFI_CONNECTED_BIT);
         s_wifi_connected = false;
-        esp_wifi_connect();
+        xEventGroupClearBits(water_data_get_event_group(), WIFI_CONNECTED_BIT);
+        s_retry_count++;
+        if (s_retry_count < WIFI_STA_MAX_RETRY) {
+            ESP_LOGW(TAG, "Mat ket noi WiFi. Thu lai lan %d/%d...", s_retry_count, WIFI_STA_MAX_RETRY);
+            esp_wifi_connect();
+        } else {
+            ESP_LOGE(TAG, "Khong the ket noi WiFi sau %d lan thu. Xoa config va chuyen ve SoftAP...", WIFI_STA_MAX_RETRY);
+            wifi_manager_clear_config();
+            esp_restart();
+        }
     }
 }
 
@@ -341,22 +487,11 @@ void wifi_manager_init(void) {
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
-    char saved_ssid[64] = {0};
-    char saved_pass[64] = {0};
-    size_t ssid_len = sizeof(saved_ssid);
-    size_t pass_len = sizeof(saved_pass);
-    esp_err_t err = wifi_config_load(saved_ssid, &ssid_len, saved_pass, &pass_len);
+    const char *ssid = "ptit";
+    const char *pass = "ptit123123";
 
-    if (err == ESP_OK && strlen(saved_ssid) > 0) {
-        ESP_LOGI(TAG, "Tim thay cau hinh WiFi da luu: %s", saved_ssid);
-        ESP_LOGI(TAG, "Dang thu ket noi...");
-        wifi_init_sta(saved_ssid, saved_pass);
-    } else {
-        ESP_LOGI(TAG, "Chua co cau hinh WiFi. Phat SoftAP de cau hinh...");
-        wifi_init_softap();
-        start_http_server();
-        water_data_get()->mode = FLOW_MODE_CONFIG;
-    }
+    ESP_LOGI(TAG, "Connecting to hardcoded WiFi: SSID=%s", ssid);
+    wifi_init_sta(ssid, pass);
 }
 
 void wifi_manager_reset(void) {

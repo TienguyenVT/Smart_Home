@@ -13,8 +13,11 @@
 #include "pzem004t.h"
 #include "mqtt_manager.h"
 #include "relay_control.h"
+#include "ssd1306.h"
 
 static const char *TAG = "MAIN";
+
+static ssd1306_display_t s_disp;
 
 static const char *mode_to_string(flow_mode_t mode) {
     switch (mode) {
@@ -32,36 +35,50 @@ void monitor_task(void *pvParameters) {
     water_sensor_data_t *data = water_data_get();
     EventGroupHandle_t evt = water_data_get_event_group();
 
-    TickType_t last_serial_time = 0;
-    TickType_t last_mqtt_time = 0;
+    TickType_t last_serial_time = xTaskGetTickCount();
+    TickType_t last_mqtt_time = xTaskGetTickCount();
 
     while (1) {
         xEventGroupWaitBits(evt, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
 
         TickType_t current_time = xTaskGetTickCount();
 
+        /* Determine intervals based on current mode */
+        water_data_lock();
+        flow_mode_t current_mode = data->mode;
+        water_data_unlock();
+
         TickType_t serial_interval;
-        if (data->mode == FLOW_MODE_CONFIG) {
+        if (current_mode == FLOW_MODE_CONFIG) {
             serial_interval = pdMS_TO_TICKS(5000);
-        } else if (data->mode == FLOW_MODE_IDLE) {
+        } else if (current_mode == FLOW_MODE_IDLE) {
             serial_interval = pdMS_TO_TICKS(10000);
         } else {
             serial_interval = pdMS_TO_TICKS(2000);
         }
 
+        /* MQTT publishes faster (1s) during ACTIVE/LEAK for real-time updates */
+        TickType_t mqtt_interval;
+        if (current_mode == FLOW_MODE_ACTIVE || current_mode == FLOW_MODE_LEAK) {
+            mqtt_interval = pdMS_TO_TICKS(1000);
+        } else {
+            mqtt_interval = pdMS_TO_TICKS(2000);
+        }
+
         if (current_time - last_serial_time >= serial_interval || last_serial_time == 0) {
+            water_data_lock();
             printf("\n========== Water Flow Monitor ==========\n");
             printf("  Mode:    %s\n", mode_to_string(data->mode));
             printf("  MAC:     %s\n", data->mac_address);
 
             if (data->mode == FLOW_MODE_CONFIG) {
-                printf("  Status:  Phat SoftAP 'WaterFlow-Setup'\n");
+                printf("  Status:  Phat SoftAP '%s'\n", WATER_WIFI_AP_SSID);
                 printf("  IP:      192.168.4.1\n");
-                printf("  Pass:    12345678\n");
+                printf("  Pass:    %s\n", strlen(WATER_WIFI_AP_PASSWORD) >= 8 ? WATER_WIFI_AP_PASSWORD : "(khong co)");
             } else {
                 printf("  --- YF-S201 ---\n");
-                printf("  Flow:    %.2f L/min\n", data->flow_rate);
-                printf("  Total:   %.3f L\n", data->total_volume);
+                printf("  Flow:    %.0f mL/min\n", data->flow_rate);
+                printf("  Total:   %.0f mL\n", data->total_volume);
                 printf("  Pulses:  %lu\n", data->pulse_count);
                 printf("  --- PZEM-004T ---\n");
                 printf("  Voltage: %.1f V\n", data->voltage);
@@ -72,11 +89,12 @@ void monitor_task(void *pvParameters) {
                 printf("  State:   %s\n", relay_get_state() ? "ON" : "OFF");
             }
             printf("==========================================\n");
+            water_data_unlock();
             last_serial_time = current_time;
         }
 
-        if (current_time - last_mqtt_time >= pdMS_TO_TICKS(1000) || last_mqtt_time == 0) {
-            if (data->mode != FLOW_MODE_CONFIG) {
+        if (current_time - last_mqtt_time >= mqtt_interval) {
+            if (current_mode != FLOW_MODE_CONFIG) {
                 time_t now = time(NULL);
                 struct tm timeinfo;
                 localtime_r(&now, &timeinfo);
@@ -84,21 +102,23 @@ void monitor_task(void *pvParameters) {
                 strftime(time_str, sizeof(time_str), "%Y-%m-%dT%H:%M:%SZ", &timeinfo);
 
                 char payload[512];
+                water_data_lock();
                 snprintf(payload, sizeof(payload),
                     "{\"timestamp\":\"%s\",\"mac_address\":\"%s\","
                     "\"voltage\":%.1f,\"current\":%.3f,\"power\":%.1f,\"energy\":%.4f,"
-                    "\"flow_rate\":%.2f,\"total_volume\":%.3f,\"pulse_count\":%lu,\"mode\":\"%s\"}",
+                    "\"flow_rate\":%.0f,\"total_volume\":%.0f,\"pulse_count\":%lu,\"mode\":\"%s\"}",
                     time_str, data->mac_address,
                     data->voltage, data->current, data->power, data->total_energy_kwh,
                     data->flow_rate, data->total_volume, data->pulse_count,
                     mode_to_string(data->mode));
+                water_data_unlock();
 
                 mqtt_manager_publish_sensor_data(payload);
             }
-            last_mqtt_time += pdMS_TO_TICKS(1000);
+            last_mqtt_time = current_time;
         }
 
-        vTaskDelay(pdMS_TO_TICKS(200));
+        vTaskDelay(pdMS_TO_TICKS(100));
     }
 }
 
@@ -123,6 +143,15 @@ void app_main(void) {
 
     water_flow_sensor_init();
     pzem004t_init();
+
+    esp_err_t err = ssd1306_display_init(&s_disp);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "SSD1306 display init failed: %s", esp_err_to_name(err));
+    } else {
+        xTaskCreate(ssd1306_display_task, SSD1306_DISPLAY_TASK_NAME,
+                     SSD1306_DISPLAY_TASK_STACK, &s_disp,
+                     SSD1306_DISPLAY_TASK_PRIO, NULL);
+    }
 
     xTaskCreate(water_flow_sensor_task, "water_flow_task", 4096, NULL, 5, NULL);
     xTaskCreate(pzem004t_task,          "pzem_task",       4096, NULL, 5, NULL);

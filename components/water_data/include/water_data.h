@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
+#include "freertos/semphr.h"
 
 #define WIFI_CONNECTED_BIT BIT0
 
@@ -27,9 +28,8 @@ typedef struct {
     float current;           
     float power;            
 
-    float total_energy_wh;   
     float total_energy_kwh;  
-    uint32_t last_energy_tick; 
+    int64_t last_energy_tick_ms; 
 
     char mac_address[18];    
 } water_sensor_data_t;
@@ -37,6 +37,8 @@ typedef struct {
 water_sensor_data_t *water_data_get(void);
 EventGroupHandle_t water_data_get_event_group(void);
 void water_data_init(void);
-void water_data_update_energy(uint32_t current_tick_ms);
+void water_data_update_energy(int64_t current_tick_ms);
+void water_data_lock(void);
+void water_data_unlock(void);
 
 #endif 

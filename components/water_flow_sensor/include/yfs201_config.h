@@ -12,9 +12,9 @@
 #define FLOW_CALC_PERIOD_MS        1000
 
 
-#define FLOW_DETECT_THRESHOLD      0.1f
+#define FLOW_DETECT_THRESHOLD      100.0f
 
-#define FLOW_LEAK_THRESHOLD        2.0f
+#define FLOW_LEAK_THRESHOLD        2000.0f
 
 #define FLOW_CONFIRM_CYCLES        3
 
