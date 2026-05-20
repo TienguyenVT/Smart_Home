@@ -167,10 +167,7 @@ void pzem004t_init(void) {
 
 void pzem004t_task(void *pvParameters) {
     ESP_LOGI(TAG, "PZEM-004T Task Started...");
-
-    EventGroupHandle_t evt = water_data_get_event_group();
-    xEventGroupWaitBits(evt, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
-    ESP_LOGI(TAG, "WiFi connected! PZEM-004T bat dau hoat dong.");
+    ESP_LOGI(TAG, "PZEM-004T bat dau hoat dong.");
 
     /* NOTE: pzem004t_init() is called from app_main() before this task starts.
      * Do NOT call it again here — it would reinstall the UART driver. */

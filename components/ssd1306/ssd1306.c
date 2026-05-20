@@ -1,13 +1,15 @@
 #include "ssd1306.h"
+#include "ssd1306_config.h"
 #include "water_data.h"
 #include "relay_control.h"
+#include "driver/gpio.h"
 #include "esp_log.h"
 #include <string.h>
 #include <stdio.h>
 
 static const char *TAG = "SSD1306";
 
-static SemaphoreHandle_t s_i2c_mutex;
+// Mutex is no longer needed with the new I2C master API
 
 /* 8x8 font — ASCII 32-126 (8 bytes per character) */
 static const uint8_t font8x8[][8] = {
@@ -108,34 +110,25 @@ static const uint8_t font8x8[][8] = {
     { 0x10, 0x08, 0x08, 0x10, 0x08, 0x00, 0x00, 0x00 }, /* 126 ~       */
 };
 
-static void ssd1306_write_cmd(ssd1306_t *dev, uint8_t cmd) {
-    if (s_i2c_mutex == NULL || xSemaphoreTake(s_i2c_mutex, portMAX_DELAY) != pdTRUE) {
-        return;
+static esp_err_t ssd1306_write_cmd(ssd1306_t *dev, uint8_t cmd) {
+    uint8_t buffer[2] = {0x00, cmd};
+    esp_err_t err = i2c_master_transmit(dev->dev_handle, buffer, 2, -1);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "I2C cmd 0x%02X failed: %s", cmd, esp_err_to_name(err));
     }
-    i2c_cmd_handle_t cmd_h = i2c_cmd_link_create();
-    i2c_master_start(cmd_h);
-    i2c_master_write_byte(cmd_h, (dev->address << 1) | I2C_MASTER_WRITE, true);
-    i2c_master_write_byte(cmd_h, 0x00, true);
-    i2c_master_write_byte(cmd_h, cmd, true);
-    i2c_master_stop(cmd_h);
-    i2c_master_cmd_begin(dev->i2c_port, cmd_h, pdMS_TO_TICKS(10));
-    i2c_cmd_link_delete(cmd_h);
-    xSemaphoreGive(s_i2c_mutex);
+    return err;
 }
 
-static void ssd1306_write_data(ssd1306_t *dev, uint8_t *data, size_t len) {
-    if (s_i2c_mutex == NULL || xSemaphoreTake(s_i2c_mutex, portMAX_DELAY) != pdTRUE) {
-        return;
+static esp_err_t ssd1306_write_data(ssd1306_t *dev, uint8_t *data, size_t len) {
+    uint8_t buffer[129];
+    if (len > 128) len = 128;
+    buffer[0] = 0x40;
+    memcpy(buffer + 1, data, len);
+    esp_err_t err = i2c_master_transmit(dev->dev_handle, buffer, len + 1, -1);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "I2C data write failed: %s", esp_err_to_name(err));
     }
-    i2c_cmd_handle_t cmd_h = i2c_cmd_link_create();
-    i2c_master_start(cmd_h);
-    i2c_master_write_byte(cmd_h, (dev->address << 1) | I2C_MASTER_WRITE, true);
-    i2c_master_write_byte(cmd_h, 0x40, true);
-    i2c_master_write(cmd_h, data, len, true);
-    i2c_master_stop(cmd_h);
-    i2c_master_cmd_begin(dev->i2c_port, cmd_h, pdMS_TO_TICKS(10));
-    i2c_cmd_link_delete(cmd_h);
-    xSemaphoreGive(s_i2c_mutex);
+    return err;
 }
 
 static void ssd1306_set_page(ssd1306_t *dev, uint8_t page) {
@@ -184,59 +177,65 @@ static void ssd1306_draw_text(ssd1306_t *dev, uint8_t col, uint8_t page, const c
     }
 }
 
-static void ssd1306_draw_underline(ssd1306_t *dev, uint8_t page) {
-    uint8_t line[128];
-    memset(line, 0xFF, 128);
-    ssd1306_set_page(dev, page);
-    ssd1306_write_data(dev, line, 128);
-}
+// Unused function ssd1306_draw_underline removed
 
-void ssd1306_init(ssd1306_t *dev, i2c_port_t i2c_port) {
-    dev->i2c_port = i2c_port;
-    dev->address = SSD1306_I2C_ADDRESS;
-
-    i2c_config_t conf = {
-        .mode = I2C_MODE_MASTER,
-        .sda_io_num = SSD1306_SDA_PIN,
-        .scl_io_num = SSD1306_SCL_PIN,
-        .sda_pullup_en = GPIO_PULLUP_ENABLE,
-        .scl_pullup_en = GPIO_PULLUP_ENABLE,
-        .master.clk_speed = SSD1306_I2C_SPEED,
+void ssd1306_init(ssd1306_t *dev) {
+    // 1. GPIO Reset sequence
+    gpio_config_t reset_conf = {
+        .pin_bit_mask = (1ULL << SSD1306_RESET_PIN),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
     };
-    i2c_param_config(i2c_port, &conf);
-    i2c_driver_install(i2c_port, conf.mode, 0, 0, 0);
+    gpio_config(&reset_conf);
 
-    ssd1306_write_cmd(dev, 0xAE);
+    gpio_set_level(SSD1306_RESET_PIN, 0);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    gpio_set_level(SSD1306_RESET_PIN, 1);
+    vTaskDelay(pdMS_TO_TICKS(SSD1306_RESET_DELAY_MS));
+
+    // Note: I2C master bus initialization is now handled in ssd1306_display_init()
+
+    // 3. SSD1306 init sequence
+    ssd1306_write_cmd(dev, 0xAE);  // Display OFF
     ssd1306_write_cmd(dev, 0xD5);
-    ssd1306_write_cmd(dev, 0x80);
+    ssd1306_write_cmd(dev, 0x80);  // Clock div ratio + freq
     ssd1306_write_cmd(dev, 0xA8);
-    ssd1306_write_cmd(dev, 0x3F);
+    ssd1306_write_cmd(dev, 0x3F);  // Mux ratio = 64
     ssd1306_write_cmd(dev, 0xD3);
-    ssd1306_write_cmd(dev, 0x00);
-    ssd1306_write_cmd(dev, 0x40);
+    ssd1306_write_cmd(dev, 0x00);  // Display offset = 0
+    ssd1306_write_cmd(dev, 0x40);  // Start line = 0
     ssd1306_write_cmd(dev, 0x8D);
-    ssd1306_write_cmd(dev, 0x14);
+    ssd1306_write_cmd(dev, 0x14);  // Enable charge pump
+
+    // Delay it nhat 100ms sau khi enable charge pump (datasheet requirement)
+    vTaskDelay(pdMS_TO_TICKS(120));
+
     ssd1306_write_cmd(dev, 0x20);
-    ssd1306_write_cmd(dev, 0x02);
-    ssd1306_write_cmd(dev, 0xA1);
-    ssd1306_write_cmd(dev, 0xC8);
+    ssd1306_write_cmd(dev, 0x02);  // Memory addressing mode = page
+    ssd1306_write_cmd(dev, 0xA1);  // Segment remap (column 0 = rightmost)
+    ssd1306_write_cmd(dev, 0xC8);  // COM scan direction = from COM[N-1] to COM[0]
     ssd1306_write_cmd(dev, 0xDA);
-    ssd1306_write_cmd(dev, 0x12);
+    ssd1306_write_cmd(dev, 0x12);  // COM pins config
     ssd1306_write_cmd(dev, 0x81);
-    ssd1306_write_cmd(dev, 0xCF);
+    ssd1306_write_cmd(dev, 0xCF);  // Contrast
     ssd1306_write_cmd(dev, 0xD9);
-    ssd1306_write_cmd(dev, 0xF1);
+    ssd1306_write_cmd(dev, 0xF1);  // Pre-charge period
     ssd1306_write_cmd(dev, 0xDB);
-    ssd1306_write_cmd(dev, 0x40);
-    ssd1306_write_cmd(dev, 0xA4);
-    ssd1306_write_cmd(dev, 0xA6);
-    ssd1306_write_cmd(dev, 0xAF);
+    ssd1306_write_cmd(dev, 0x40);  // VCOMH deselect level
+    ssd1306_write_cmd(dev, 0xA4);  // Display follows RAM content
+    ssd1306_write_cmd(dev, 0xA6);  // Normal display (not inverted)
+    ssd1306_write_cmd(dev, 0xAF);  // Display ON
+
+    ESP_LOGI(TAG, "SSD1306 init done (addr=0x%02X, reset=GPIO%u)",
+             dev->address, (uint8_t)SSD1306_RESET_PIN);
 
     ssd1306_clear(dev);
 }
 
 void ssd1306_deinit(ssd1306_t *dev) {
-    i2c_driver_delete(dev->i2c_port);
+    // Note: I2C master device deletion is handled in main or display task deinit
     (void)dev;
 }
 
@@ -310,21 +309,17 @@ static void ssd1306_render_display(ssd1306_t *dev, water_sensor_data_t *data, bo
 void ssd1306_display_task(void *pvParameters) {
     ssd1306_display_t *disp = (ssd1306_display_t *)pvParameters;
 
-    ESP_LOGI(TAG, "Display task started (I2C port=%d, addr=0x%02X)",
-             disp->i2c_port, disp->address);
+    ESP_LOGI(TAG, "Display task started (addr=0x%02X)", disp->address);
 
     ssd1306_t dev = {
-        .i2c_port = disp->i2c_port,
+        .dev_handle = disp->dev_handle,
         .address  = disp->address,
     };
-    ssd1306_init(&dev, disp->i2c_port);
+    ssd1306_init(&dev);
 
     water_sensor_data_t *data = water_data_get();
-    EventGroupHandle_t evt = water_data_get_event_group();
 
     while (disp->running) {
-        xEventGroupWaitBits(evt, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
-
         ssd1306_render_display(&dev, data, relay_get_state());
 
         vTaskDelay(pdMS_TO_TICKS(SSD1306_REFRESH_INTERVAL_MS));
@@ -335,17 +330,34 @@ void ssd1306_display_task(void *pvParameters) {
 }
 
 esp_err_t ssd1306_display_init(ssd1306_display_t *disp) {
-    if (s_i2c_mutex == NULL) {
-        s_i2c_mutex = xSemaphoreCreateMutex();
-        if (s_i2c_mutex == NULL) {
-            ESP_LOGE(TAG, "Failed to create I2C mutex");
-            return ESP_ERR_NO_MEM;
-        }
-        ESP_LOGI(TAG, "I2C mutex created");
-    }
-
-    disp->i2c_port = SSD1306_I2C_PORT;
     disp->address  = SSD1306_I2C_ADDRESS;
     disp->running  = true;
+
+    i2c_master_bus_config_t bus_config = {
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .i2c_port = SSD1306_I2C_PORT,
+        .scl_io_num = SSD1306_SCL_PIN,
+        .sda_io_num = SSD1306_SDA_PIN,
+        .glitch_ignore_cnt = 7,
+        .flags.enable_internal_pullup = true,
+    };
+    
+    esp_err_t err = i2c_new_master_bus(&bus_config, &disp->bus_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to create I2C bus: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    i2c_device_config_t dev_cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = disp->address,
+        .scl_speed_hz = SSD1306_I2C_SPEED,
+    };
+    err = i2c_master_bus_add_device(disp->bus_handle, &dev_cfg, &disp->dev_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to add I2C device: %s", esp_err_to_name(err));
+        return err;
+    }
+
     return ESP_OK;
 }

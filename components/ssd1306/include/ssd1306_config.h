@@ -12,3 +12,7 @@
 
 // Địa chỉ I2C
 #define SSD1306_I2C_ADDRESS     0x3C
+
+// Chan RESET cho SSD1306 (neu co)
+#define SSD1306_RESET_PIN       GPIO_NUM_19
+#define SSD1306_RESET_DELAY_MS  100
