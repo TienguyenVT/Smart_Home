@@ -61,6 +61,7 @@ static esp_err_t send_read_command(void) {
 
 static esp_err_t read_response(float *voltage, float *current, float *power) {
     uint8_t buffer[PZEM_BUFFER_SIZE];
+    memset(buffer, 0, sizeof(buffer));
 
     int len = uart_read_bytes(s_uart_port, buffer, PZEM_RESPONSE_LEN,
                               pdMS_TO_TICKS(PZEM_UART_TIMEOUT_MS));
@@ -68,6 +69,15 @@ static esp_err_t read_response(float *voltage, float *current, float *power) {
     if (len < 0) {
         ESP_LOGE(TAG, "UART read error");
         return ESP_FAIL;
+    }
+
+    ESP_LOGI(TAG, "UART read %d bytes", len);
+    if (len > 0) {
+        char hex_str[PZEM_BUFFER_SIZE * 3 + 1] = {0};
+        for (int i = 0; i < len; i++) {
+            sprintf(&hex_str[i * 3], "%02X ", buffer[i]);
+        }
+        ESP_LOGI(TAG, "Raw data: %s", hex_str);
     }
 
     if (len < PZEM_RESPONSE_LEN) {

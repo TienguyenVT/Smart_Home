@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+    <meta charset="UTF-8">
+    <title>Water Flow Control</title>
+</head>
+<body>
+    <h1>Water Flow Relay Control</h1>
+
+    <p>Trang thai relay: <strong id="relay-status">DANG LAY...</strong></p>
+
+    <button onclick="sendCommand('ON')">BAT</button>
+    <button onclick="sendCommand('OFF')">TAT</button>
+    <button onclick="sendCommand('TOGGLE')">DOI</button>
+
+    <p>Ket noi MQTT: <strong id="mqtt-status">DANG KET NOI...</strong></p>
+
+    <script src="https://unpkg.com/mqtt@5.0.0/dist/mqtt.min.js"></script>
+    <script>
+        var client = mqtt.connect('wss://eaa56c03c1bd4c0194b2fb3dd11cfe4a.s1.eu.hivemq.cloud:8884/mqtt', {
+            username: 'Cntt1234',
+            password: 'Cntt1234',
+            clientId: 'web_' + Math.random().toString(16).substr(2, 8)
+        });
+
+        client.on('connect', function() {
+            document.getElementById('mqtt-status').textContent = 'DA KET NOI';
+            client.subscribe('waterflow/relay/status');
+        });
+
+        client.on('error', function() {
+            document.getElementById('mqtt-status').textContent = 'LOI KET NOI';
+        });
+
+        client.on('message', function(topic, message) {
+            if (topic === 'waterflow/relay/status') {
+                var payload = JSON.parse(message.toString());
+                document.getElementById('relay-status').textContent = payload.relay;
+            }
+        });
+
+        function sendCommand(cmd) {
+            client.publish('waterflow/relay/control', JSON.stringify({ relay: cmd }));
+        }
+    </script>
+</body>
+</html>
