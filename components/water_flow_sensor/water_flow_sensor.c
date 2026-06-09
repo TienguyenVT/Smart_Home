@@ -15,9 +15,13 @@ static portMUX_TYPE s_pulse_mutex = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool s_new_pulse_event = false;
 static portMUX_TYPE s_event_mutex = portMUX_INITIALIZER_UNLOCKED;
 
+/* Total pulses received since boot – never reset, used for diagnostics */
+static volatile uint32_t s_total_pulses_ever = 0;
+
 static void IRAM_ATTR flow_pulse_isr(void *arg) {
     portENTER_CRITICAL_ISR(&s_pulse_mutex);
     s_pulse_count_isr++;
+    s_total_pulses_ever++;
     portEXIT_CRITICAL_ISR(&s_pulse_mutex);
 
     portENTER_CRITICAL_ISR(&s_event_mutex);
@@ -91,12 +95,28 @@ void water_flow_sensor_init(void) {
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_POSEDGE,
     };
-    gpio_config(&io_conf);
+    ESP_ERROR_CHECK(gpio_config(&io_conf));
 
-    gpio_install_isr_service(0);
-    gpio_isr_handler_add(YFS201_SIGNAL_PIN, flow_pulse_isr, NULL);
+    /* Install ISR service – may already be installed by another component */
+    esp_err_t isr_err = gpio_install_isr_service(0);
+    if (isr_err == ESP_OK) {
+        ESP_LOGI(TAG, "GPIO ISR service installed OK");
+    } else if (isr_err == ESP_ERR_INVALID_STATE) {
+        ESP_LOGI(TAG, "GPIO ISR service already installed (OK)");
+    } else {
+        ESP_LOGE(TAG, "gpio_install_isr_service FAILED: %s", esp_err_to_name(isr_err));
+        ESP_ERROR_CHECK(isr_err);
+    }
 
-    ESP_LOGI(TAG, "YF-S201 ready. VCC=5V, Signal=GPIO%d, GND=GND", YFS201_SIGNAL_PIN);
+    ESP_ERROR_CHECK(gpio_isr_handler_add(YFS201_SIGNAL_PIN, flow_pulse_isr, NULL));
+
+    /* Read and log the current GPIO level for wiring diagnostics */
+    int level = gpio_get_level(YFS201_SIGNAL_PIN);
+    ESP_LOGI(TAG, "GPIO%d current level: %d (expect HIGH when idle with pull-up)",
+             YFS201_SIGNAL_PIN, level);
+
+    ESP_LOGI(TAG, "YF-S201 ready. VCC=5V, Signal=GPIO%d (qua voltage divider 5V->3.3V), GND=GND",
+             YFS201_SIGNAL_PIN);
     ESP_LOGI(TAG, "Thong so: %d xung/L, chu ky tinh=%.1fs, nguong=%.0f mL/min",
              (int)YFS201_PULSES_PER_LITER,
              FLOW_CALC_PERIOD_MS / 1000.0f,
@@ -109,14 +129,42 @@ void water_flow_sensor_task(void *pvParameters) {
     water_flow_sensor_init();
 
     water_sensor_data_t *data = water_data_get();
-    EventGroupHandle_t evt = water_data_get_event_group();
+    ESP_LOGI(TAG, "YF-S201 sensor bat dau hoat dong.");
 
-    xEventGroupWaitBits(evt, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
-    ESP_LOGI(TAG, "WiFi connected! YF-S201 sensor bat dau hoat dong.");
+    /* ── Startup diagnostic: check for pulses in first 5 seconds ── */
+    ESP_LOGI(TAG, "=== DIAGNOSTIC: Monitoring GPIO%d for pulses (5s)... ===", YFS201_SIGNAL_PIN);
+    ESP_LOGI(TAG, "  Hay mo van nuoc de kiem tra cam bien hoat dong.");
+    for (int i = 0; i < 5; i++) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        uint32_t cur;
+        portENTER_CRITICAL(&s_pulse_mutex);
+        cur = s_total_pulses_ever;
+        portEXIT_CRITICAL(&s_pulse_mutex);
+
+        int level = gpio_get_level(YFS201_SIGNAL_PIN);
+        ESP_LOGI(TAG, "  [%d/5s] GPIO level=%d, total_pulses=%lu", i + 1, level, cur);
+    }
+
+    uint32_t diag_pulses;
+    portENTER_CRITICAL(&s_pulse_mutex);
+    diag_pulses = s_total_pulses_ever;
+    portEXIT_CRITICAL(&s_pulse_mutex);
+
+    if (diag_pulses == 0) {
+        ESP_LOGW(TAG, "=== CANH BAO: Khong nhan duoc xung nao trong 5s! ===");
+        ESP_LOGW(TAG, "  Kiem tra:");
+        ESP_LOGW(TAG, "  1. Day tin hieu YF-S201 -> GPIO%d (qua voltage divider)", YFS201_SIGNAL_PIN);
+        ESP_LOGW(TAG, "  2. Nguon 5V cap cho cam bien");
+        ESP_LOGW(TAG, "  3. Van nuoc da mo chua");
+        ESP_LOGW(TAG, "  4. Dien tro pull-up ngoai 10kOhm len 3.3V");
+    } else {
+        ESP_LOGI(TAG, "=== OK: Nhan duoc %lu xung trong 5s. Cam bien hoat dong tot! ===", diag_pulses);
+    }
 
     uint32_t last_calc_time = 0;
     float prev_flow_rate = 0.0f;
     bool first_cycle = true;
+    uint32_t debug_cycle_count = 0;
 
     while (1) {
         uint32_t current_time = xTaskGetTickCount() * portTICK_PERIOD_MS;
@@ -138,10 +186,25 @@ void water_flow_sensor_task(void *pvParameters) {
             update_flow_mode(data, flow_rate);
             water_data_unlock();
 
+            /* Always log when flow is detected */
             if (flow_rate != prev_flow_rate || data->mode != FLOW_MODE_IDLE) {
                 ESP_LOGI(TAG, "Flow: %.0f mL/min | Total: %.0f mL | Pulses: %lu | Mode: %d",
                          flow_rate, data->total_volume, pulses, data->mode);
                 prev_flow_rate = flow_rate;
+            }
+
+            /* Periodic raw data log every ~2s to verify sensor input even when idle */
+            debug_cycle_count++;
+            if (debug_cycle_count >= (2000 / FLOW_CALC_PERIOD_MS)) {
+                uint32_t total;
+                portENTER_CRITICAL(&s_pulse_mutex);
+                total = s_total_pulses_ever;
+                portEXIT_CRITICAL(&s_pulse_mutex);
+
+                int level = gpio_get_level(YFS201_SIGNAL_PIN);
+                ESP_LOGI(TAG, "[RAW DATA] GPIO%d level=%d | cycle_pulses=%lu | total_ever=%lu | flow=%.0f mL/min",
+                         YFS201_SIGNAL_PIN, level, pulses, total, flow_rate);
+                debug_cycle_count = 0;
             }
 
             last_calc_time = current_time;

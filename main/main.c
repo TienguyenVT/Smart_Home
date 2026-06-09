@@ -33,14 +33,11 @@ void monitor_task(void *pvParameters) {
     ESP_LOGI(TAG, "Monitor Task Started...");
 
     water_sensor_data_t *data = water_data_get();
-    EventGroupHandle_t evt = water_data_get_event_group();
 
     TickType_t last_serial_time = xTaskGetTickCount();
     TickType_t last_mqtt_time = xTaskGetTickCount();
 
     while (1) {
-        xEventGroupWaitBits(evt, WIFI_CONNECTED_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
-
         TickType_t current_time = xTaskGetTickCount();
 
         /* Determine intervals based on current mode */
@@ -141,7 +138,7 @@ void app_main(void) {
     ESP_LOGI(TAG, "Khoi dong WiFi Provisioning...");
     wifi_manager_init();
 
-    water_flow_sensor_init();
+    /* water_flow_sensor_init() is called inside water_flow_sensor_task() */
     pzem004t_init();
 
     esp_err_t err = ssd1306_display_init(&s_disp);
